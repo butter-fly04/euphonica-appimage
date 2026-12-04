@@ -15,9 +15,9 @@ Both bundle the same application and the same minimal MPD server.  Pick the
 Fedora build for a native glibc 2.43+ system, or the anylinux build when you
 want maximum portability.
 
-## Builds run on GitHub
+## Builds 
 
-No build is required on the host.  The workflow
+The workflow
 [`.github/workflows/build.yml`](.github/workflows/build.yml) runs on GitHub
 Actions:
 
