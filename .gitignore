@@ -10,6 +10,10 @@
 # Build output
 /dist/
 
+# quick-sharun work tree (anylinux build)
+/AppDir/
+/_test-app/
+
 # Python caches
 __pycache__/
 *.pyc

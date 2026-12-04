@@ -1,8 +1,14 @@
-name: Build Euphonica AppImage
+name: Build Euphonica AppImages
 
-# The AppImage is built on Fedora 44 inside rootless Podman.  The GitHub
-# runner OS is only the CI host; it does not affect the AppImage's glibc
-# requirement or its target distribution.
+# Two variants are produced for every upstream tag and published together in
+# one GitHub release:
+#
+#   * fedora44  - built in rootless Podman on Fedora 44, requires glibc 2.43+
+#   * anylinux  - built in Arch Linux with quick-sharun, bundles its own glibc
+#                 and dynamic loader and runs on glibc and musl systems
+#
+# The anylinux build is smoke-tested on Debian 12, Ubuntu 24.04, Fedora 44 and
+# Arch Linux.  Debian 11 and Alpine are intentionally not tested.
 
 on:
   workflow_dispatch:
@@ -17,6 +23,15 @@ on:
         required: false
         default: false
         type: boolean
+      variant:
+        description: "Which variant(s) to build"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - anylinux
+          - fedora
   schedule:
     - cron: "40 3 * * 1"
   push:
@@ -42,9 +57,18 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      variant: ${{ steps.variant.outputs.variant }}
       should_build: ${{ steps.decide.outputs.should_build }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve variant
+        id: variant
+        env:
+          VARIANT: ${{ github.event.inputs.variant }}
+        run: |
+          set -euo pipefail
+          echo "variant=${VARIANT:-all}" >> "$GITHUB_OUTPUT"
 
       - name: Resolve upstream tag
         id: tag
@@ -65,7 +89,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "==> Upstream tag: $tag"
 
-      - name: Check for an existing release
+      - name: Check for an existing release with both variants
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,17 +98,21 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "${FORCE:-false}" != "true" ]; then
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "==> Release $TAG already exists; nothing to do."
-              echo "should_build=false" >> "$GITHUB_OUTPUT"
-              exit 0
+            if gh release view "$TAG" --json assets --jq '.assets[].name' > /tmp/assets 2>/dev/null; then
+              if grep -q 'fedora44' /tmp/assets && grep -q 'anylinux' /tmp/assets; then
+                echo "==> Release $TAG already has both variants; nothing to do."
+                echo "should_build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
             fi
           fi
           echo "should_build=true" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-fedora:
     needs: resolve
-    if: needs.resolve.outputs.should_build == 'true'
+    if: |
+      needs.resolve.outputs.should_build == 'true' &&
+      (needs.resolve.outputs.variant == 'all' || needs.resolve.outputs.variant == 'fedora')
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -140,17 +168,17 @@ jobs:
             tools
             work/fedora44/downloads
             work/fedora44/cargo-home
-          key: ${{ runner.os }}-${{ env.APP_NAME }}-${{ needs.resolve.outputs.tag }}-${{ hashFiles('packaging/**') }}
+          key: ${{ runner.os }}-${{ env.APP_NAME }}-fedora44-${{ needs.resolve.outputs.tag }}-${{ hashFiles('packaging/**') }}
           restore-keys: |
-            ${{ runner.os }}-${{ env.APP_NAME }}-${{ needs.resolve.outputs.tag }}-
-            ${{ runner.os }}-${{ env.APP_NAME }}-
+            ${{ runner.os }}-${{ env.APP_NAME }}-fedora44-${{ needs.resolve.outputs.tag }}-
+            ${{ runner.os }}-${{ env.APP_NAME }}-fedora44-
 
-      - name: Build AppImage
+      - name: Build Fedora 44 AppImage
         env:
           EUPHONICA_TAG: ${{ needs.resolve.outputs.tag }}
         run: ./build.sh "$DISTRO"
 
-      - name: Test AppImage in clean Fedora 44 and Ubuntu 26.04 containers
+      - name: Test in clean Fedora 44 and Ubuntu 26.04 containers
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -172,14 +200,109 @@ jobs:
           ( cd dist && sha256sum "$(basename "$app")" ) > "$app.sha256"
           cat "$app.sha256"
 
-      - name: Upload workflow artifact
+      - name: Upload Fedora artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP_NAME }}-${{ needs.resolve.outputs.tag }}
+          name: Euphonica-fedora44-${{ needs.resolve.outputs.tag }}
           path: |
             dist/*.AppImage
             dist/*.sha256
           retention-days: 14
+
+  build-anylinux:
+    needs: resolve
+    if: |
+      needs.resolve.outputs.should_build == 'true' &&
+      (needs.resolve.outputs.variant == 'all' || needs.resolve.outputs.variant == 'anylinux')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container: ghcr.io/pkgforge-dev/archlinux:latest
+    env:
+      EUPHONICA_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Arch container
+        uses: pkgforge-dev/anylinux-setup-action@ba7321e11074f9e387a0634e653d09b115d576cd # v6
+
+      - name: Install dependencies and build Euphonica + MPD
+        run: /bin/sh ./anylinux/get-dependencies.sh
+
+      - name: Build anylinux AppImage
+        run: /bin/sh ./anylinux/make-appimage.sh
+
+      - name: Create checksum
+        run: |
+          set -euo pipefail
+          app="$(ls dist/*.AppImage)"
+          ( cd dist && sha256sum "$(basename "$app")" ) > "$app.sha256"
+          cat "$app.sha256"
+
+      - name: Upload anylinux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Euphonica-anylinux-${{ needs.resolve.outputs.tag }}
+          path: |
+            dist/*.AppImage
+            dist/*.sha256
+            dist/*.zsync
+          retention-days: 14
+
+  test-portability:
+    needs: [resolve, build-anylinux]
+    if: |
+      always() &&
+      needs.build-anylinux.result == 'success' &&
+      (needs.resolve.outputs.variant == 'all' || needs.resolve.outputs.variant == 'anylinux')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Debian 12", image: "debian:12" }
+          - { name: "Ubuntu 24.04", image: "ubuntu:24.04" }
+          - { name: "Fedora 44", image: "fedora:44" }
+          - { name: "Arch Linux", image: "archlinux:latest" }
+          # Debian 11 is replaced by Debian 12; Alpine/musl testing is skipped
+          # by request.  The bundle itself still supports musl hosts.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download anylinux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Euphonica-anylinux-${{ needs.resolve.outputs.tag }}
+          path: dist
+
+      - name: Test on ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          chmod +x dist/*.AppImage
+          docker run --rm \
+            -v "$PWD/dist:/app:ro" \
+            -v "$PWD/anylinux/container-test.sh:/container-test.sh:ro" \
+            "${{ matrix.image }}" \
+            /bin/sh /container-test.sh
+
+  release:
+    needs: [resolve, build-fedora, build-anylinux, test-portability]
+    if: |
+      always() &&
+      needs.resolve.outputs.should_build == 'true' &&
+      (needs.build-fedora.result == 'success' || needs.build-fedora.result == 'skipped') &&
+      (needs.build-anylinux.result == 'success' || needs.build-anylinux.result == 'skipped') &&
+      (needs.build-fedora.result == 'success' || needs.build-anylinux.result == 'success') &&
+      (needs.test-portability.result == 'success' || needs.test-portability.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Show artifacts
+        run: ls -lh dist
 
       - name: Publish GitHub release
         env:
@@ -187,25 +310,36 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
-          app="$(ls dist/*.AppImage)"
-          sha="$app.sha256"
           notes="$(mktemp)"
           {
-            echo "Automated Fedora 44 build of \`$TAG\`."
+            echo "Automated AppImage builds of \`$TAG\`."
+            echo
+            echo "Two variants are attached. Pick the one that matches your system:"
+            echo
+            echo "| Asset | Runs on |"
+            echo "|---|---|"
+            echo "| \`Euphonica-*-fedora44-*.AppImage\` | glibc 2.43+ (Fedora 44, Ubuntu 26.04, Linux Mint 27 or newer) |"
+            echo "| \`Euphonica-*-anylinux-*.AppImage\` | Any Linux, including older glibc and musl distros (bundles its own glibc and loader) |"
             echo
             echo "- Upstream: $UPSTREAM_URL"
-            echo "- Build environment: Fedora 44 (glibc 2.43)"
             echo "- AppImage runtime: type 2"
-            echo "- SHA-256: \`$(cut -d' ' -f1 "$sha")\`"
             echo
-            echo "Requires glibc 2.43 or newer (Ubuntu 26.04, Linux Mint 27, or newer)."
+            echo "The anylinux build is smoke-tested on Debian 12, Ubuntu 24.04, Fedora 44 and Arch Linux."
           } > "$notes"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$app" "$sha" --clobber
-            gh release edit "$TAG" --notes-file "$notes"
-          else
-            gh release create "$TAG" "$app" "$sha" \
-              --title "$APP_NAME $TAG (Fedora 44)" \
-              --notes-file "$notes"
-          fi
+          # The two variants may be dispatched separately; create the release
+          # once and let the loser of a race find it on the next attempt.
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create "$TAG" \
+                 --title "$APP_NAME $TAG" \
+                 --notes-file "$notes"; then
+              break
+            fi
+            sleep 5
+          done
+
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --title "$APP_NAME $TAG" --notes-file "$notes"

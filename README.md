@@ -1,60 +1,82 @@
-# Euphonica AppImage (Fedora 44)
+# Euphonica AppImage
 
-Self-contained AppImage build of [Euphonica](https://github.com/htkhiem/euphonica),
+Self-contained AppImages of [Euphonica](https://github.com/htkhiem/euphonica),
 a GTK4/libadwaita MPD client.
 
-The build runs entirely in rootless Podman.  The host is never modified and no
-host packages are installed.
+Every upstream tag is published as **two compatible variants in the same
+GitHub release**:
 
-See [BUILD-PROCESS.md](BUILD-PROCESS.md) for the complete end-to-end build
-recipe, including the minimal MPD build and the path-relocation strategy.
+| Asset | Built with | Runs on |
+|---|---|---|
+| `Euphonica-*-fedora44-x86_64.AppImage` | Fedora 44 in rootless Podman | glibc 2.43+ (Fedora 44, Ubuntu 26.04, Linux Mint 27 or newer) |
+| `Euphonica-*-anylinux-x86_64.AppImage` | Arch Linux + [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) | Any Linux, including older glibc and musl distros (bundles its own glibc and dynamic loader) |
 
-## Build
+Both bundle the same application and the same minimal MPD server.  Pick the
+Fedora build for a native glibc 2.43+ system, or the anylinux build when you
+want maximum portability.
+
+## Builds run on GitHub
+
+No build is required on the host.  The workflow
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs on GitHub
+Actions:
+
+- on every push to `main`,
+- weekly on a schedule (skips tags that already have both variants), and
+- on demand, where you can choose `all`, `anylinux`, or `fedora`.
+
+The Fedora job builds and tests the AppImage inside rootless Podman.  The
+anylinux job builds in the Arch Linux container, deploys the binaries with
+`quick-sharun`, and smoke-tests the result.  The anylinux AppImage is then
+tested on Debian 12, Ubuntu 24.04, Fedora 44 and Arch Linux.  Debian 11 is
+replaced by Debian 12, and Alpine/musl testing is intentionally skipped; the
+bundle itself still supports musl hosts.
+
+A single `release` job downloads both artifacts and uploads them to the release
+tagged with the upstream tag, so the two variants always live under the same
+release.
+
+### Manual run
+
+```sh
+gh workflow run build.yml --ref main -f variant=all
+gh workflow run build.yml --ref main -f variant=anylinux -f force=true
+```
+
+Or use **Actions → Build Euphonica AppImages → Run workflow**.
+
+## Local builds
+
+### Fedora 44 (native glibc)
 
 ```sh
 ./build.sh fedora44
 ```
 
-The build image is self-contained and starts from `quay.io/fedora/fedora:44`.
-Set `BASE_IMAGE` to reuse another Fedora 44 image (for example a local build
-base), and `EUPHONICA_TAG` to build a tagged upstream release instead of the
-default branch:
+See [BUILD-PROCESS.md](BUILD-PROCESS.md) for the complete Fedora recipe,
+including the minimal MPD build and the path-relocation strategy.
+
+### anylinux
+
+The anylinux build needs an Arch Linux environment with
+[`quick-sharun`](https://github.com/pkgforge-dev/Anylinux-AppImages/blob/main/useful-tools/quick-sharun.sh)
+and `get-debloated-pkgs` installed:
 
 ```sh
-EUPHONICA_TAG=v0.99.8-beta-1 ./build.sh fedora44
+export EUPHONICA_TAG=v0.99.8-beta-1
+/bin/sh anylinux/get-dependencies.sh
+/bin/sh anylinux/make-appimage.sh
 ```
 
-The MPD source tarball and the `CARGO_HOME` registry are kept under
-`work/fedora44/`, so rebuilding does not download them again.  Set
-`FORCE_IMAGE=1` to rebuild the dependency image.
-
-The result is written to:
-
-```
-dist/Euphonica-0.99.8-fedora44-x86_64.AppImage
-```
-
-## GitHub Actions
-
-`.github/workflows/build.yml` runs on every push to `main`, weekly on a
-schedule, and on demand. It resolves the newest Euphonica tag, builds the
-AppImage in rootless Podman, smoke-tests it in clean Fedora 44 and Ubuntu 26.04
-containers, and publishes the AppImage plus its SHA-256 as a GitHub release
-tagged with the upstream tag. Scheduled runs skip tags that already have a
-release. The Cargo registry and MPD tarball are cached between runs.
-
-Use **Actions → Build Euphonica AppImage → Run workflow** to build a specific
-tag or force a rebuild.
-
-The workflow installs Podman on the disposable GitHub runner only. Local builds
-still use your existing rootless Podman and do not modify the host.
+The scripts install the dependencies, build Euphonica and a minimal MPD, then
+deploy them with `quick-sharun`.  The result is written to
+`dist/Euphonica-*-anylinux-x86_64.AppImage`.
 
 ## What is bundled
 
 - Euphonica itself (Rust, release build with LTO and stripped symbols)
 - GTK 4, libadwaita, GLib/GIO, Pango, Cairo and the rest of the ELF closure
-- PipeWire client libraries, the client configuration, the `support` and
-  `audioconvert` SPA plugins, and the client modules named by `client.conf`
+- PipeWire client libraries, client configuration and SPA plugins
 - libsecret, OpenSSL, SQLite, libwebp, ALSA
 - A **minimal MPD 0.24.15** built from source:
   - decoders: FLAC, Vorbis, Opus, MP3
@@ -64,57 +86,29 @@ still use your existing rootless Podman and do not modify the host.
   - storage: SQLite stickers and zlib-compressed database
   - everything else (FFmpeg, fluidsynth, MIDI, HTTP/WebDAV, UPnP, D-Bus,
     systemd, ...) is disabled
-- GSettings schemas, Adwaita icons, Euphonica's flags and translations
+- GSettings schemas, the Adwaita icon theme, Euphonica's flags and translations
 
-glibc, the ELF loader and the NSS modules are intentionally **not** bundled;
-they come from the host, as required for AppImage compatibility.
+The Fedora build links against the host glibc (as usual for AppImages).  The
+anylinux build also bundles glibc and the dynamic loader, which is what lets it
+run on non-FHS and musl systems.
 
-## How it works
+## How the relocated paths work
 
-Euphonica is a normal GTK application, plus two compile-time paths that need
-relocation:
+Euphonica has two compile-time paths:
 
-- `PKGDATADIR = /usr/share/euphonica` (GResource and flag SVGs)
-- `LOCALEDIR = /usr/share/locale`
+- `PKGDATADIR` (GResource and flag SVGs)
+- `LOCALEDIR` (translations)
 
-The build changes Meson's values to fixed `/tmp` paths
-(`/tmp/.euphonica-data`, `/tmp/.euph-locale`) before Rust compiles, and
-`AppRun` points those symlinks at the current AppImage mount.  Doing the
-relocation before compiling avoids patching a linked Rust binary, where string
-literals may be partly folded into immediates.  The same symlink-ownership
-guard as the Junction AppImage prevents clobbering another user's links.
+Both builds change these to fixed `/tmp` paths before Rust compiles:
 
-`AppRun` prepends the bundle to `PATH`, so Euphonica's Standalone Mode finds
-`mpd` inside the AppImage.  Client mode works without MPD.
+- Fedora: `/tmp/.euphonica-data` and `/tmp/.euph-locale`, pointed at the mount
+  by `packaging/AppRun`.
+- anylinux: the same paths, pointed at the mount by
+  `anylinux/euphonica-paths.hook`, which is sourced by the sharun `AppRun`.
 
-## Test
+Doing the relocation before compiling avoids patching a linked Rust binary,
+where string literals may be partly folded into immediates.  The symlink helper
+refuses to overwrite another user's links.
 
-```sh
-packaging/test-appimage.sh dist/Euphonica-*.AppImage
-
-# Minimum supported target
-TEST_IMAGE=ubuntu:26.04 packaging/test-appimage.sh dist/Euphonica-*.AppImage
-```
-
-This extracts the AppImage in a clean container (`TEST_IMAGE`, default
-`quay.io/fedora/fedora:44`) and checks:
-
-- `mpd --version`
-- no unresolved shared libraries in `euphonica` or `mpd`
-- the relocated path strings and bundled GResource/schemas/flags
-- that the bundled `mpd` starts and answers a TCP `status` command
-- (on hosts with `gtk4-broadwayd` and `dbus-run-session`) that the real GUI
-  starts headlessly under Broadway and stays running without panicking
-
-The final AppImage is about 42 MB.
-
-A graphical smoke test can be run on a machine with a session bus and GTK's
-Broadway daemon:
-
-```sh
-dbus-run-session -- bash -c '
-  gtk4-broadwayd :97 &
-  GDK_BACKEND=broadway BROADWAY_DISPLAY=:97 APPIMAGE_EXTRACT_AND_RUN=1 \
-    ./dist/Euphonica-*.AppImage
-'
-```
+`AppRun` prepends the bundle to `PATH`, so Euphonica's Standalone Mode finds the
+bundled `mpd`.  Client mode works without MPD.
