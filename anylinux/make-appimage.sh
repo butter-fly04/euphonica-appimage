@@ -36,9 +36,12 @@ quick-sharun \
 quick-sharun --make-appimage
 
 # Smoke-test the result under xvfb.  Euphonica falls back to its JSON settings
-# backend when dconf is not available, so no session bus is required.
+# backend when dconf is not available, so no session bus is required.  Start
+# minimised: the onboarding wizard eagerly enumerates PipeWire devices and the
+# upstream code unwraps a failed connection, which panics on a host without a
+# running PipeWire daemon.
 if command -v dbus-run-session >/dev/null 2>&1; then
-	dbus-run-session -- quick-sharun --test ./dist/*.AppImage
+	dbus-run-session -- quick-sharun --test ./dist/*.AppImage --minimized
 else
-	quick-sharun --test ./dist/*.AppImage
+	quick-sharun --test ./dist/*.AppImage --minimized
 fi

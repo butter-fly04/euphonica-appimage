@@ -36,19 +36,19 @@ rm -rf squashfs-root
 echo "--- bundled MPD"
 APPDIR="$PWD/squashfs-root" ./squashfs-root/bin/mpd --version
 
-echo "--- GUI smoke test (xvfb, software GL)"
+echo "--- GUI smoke test (xvfb, software GL, minimised)"
 log=$(mktemp)
 set +e
 if command -v dbus-run-session >/dev/null 2>&1; then
 	dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" \
 		env APPIMAGE_EXTRACT_AND_RUN=1 \
 		LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
-		timeout 40 "$app" >"$log" 2>&1
+		timeout 40 "$app" --minimized >"$log" 2>&1
 else
 	xvfb-run -a -s "-screen 0 1280x800x24" \
 		env APPIMAGE_EXTRACT_AND_RUN=1 \
 		LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
-		timeout 40 "$app" >"$log" 2>&1
+		timeout 40 "$app" --minimized >"$log" 2>&1
 fi
 rc=$?
 set -e
@@ -63,8 +63,10 @@ case "$rc" in
 		;;
 esac
 
-# Catch the failure modes that do not necessarily change the exit status.
-if grep -Eq "panicked at|Could not load resources|Unable to bind the text domain|ERROR:" "$log"; then
+# Catch the failure modes that do not necessarily change the exit status.  A
+# missing MPD/PipeWire is expected here, so do not treat ordinary errors as
+# fatal.
+if grep -Eq "panicked at|non-unwinding panic|Could not load resources|Unable to bind the text domain" "$log"; then
 	echo "GUI smoke test found a fatal error in the log" >&2
 	cat "$log" >&2
 	exit 1
